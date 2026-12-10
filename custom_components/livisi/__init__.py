@@ -21,6 +21,8 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from livisi import WrongCredentialException
+from livisi import connect as livisi_connect
+from livisi.livisi_device import LivisiDevice
 
 
 from .const import DOMAIN, LOGGER, SWITCH_DEVICE_TYPES
@@ -30,12 +32,159 @@ SERVICE_REMAP_DEVICES = "remap_devices"
 
 REMAP_DEVICES_SCHEMA = vol.Schema(
     {
-        vol.Required("device_map"): {str: str},
-        vol.Required("entity_map"): {str: str},
-        vol.Optional("serial_map", default=dict): {str: str},
+        vol.Optional("new_host"): str,
+        vol.Optional("new_password"): str,
+        vol.Optional("device_map"): {str: str},
+        vol.Optional("entity_map"): {str: str},
+        vol.Optional("serial_map"): {str: str},
         vol.Optional("dry_run", default=True): bool,
     }
 )
+
+# Keyword -> candidate capability type names, used to work out which live
+# capability a (device-based) entity's unique_id should be remapped to, since
+# the entity registry does not expose device_class/original entity attributes.
+# See _async_build_mapping for how these are used.
+BINARY_SENSOR_KEYWORDS = [
+    (["tur", "tür", "fenster"], ["WindowDoorSensor"]),
+    (["rauch"], ["SmokeDetectorSensor"]),
+    (["bewegung"], ["MotionDetectionSensor"]),
+]
+SENSOR_KEYWORDS = [
+    (["temperatur"], ["RoomTemperature", "TemperatureSensor"]),
+    (["feuchtigkeit"], ["RoomHumidity", "HumiditySensor"]),
+    (["helligkeit", "luminance"], ["LuminanceSensor"]),
+]
+DOMAIN_CAPABILITY_CANDIDATES = {
+    "switch": ["SwitchActuator"],
+    "light": ["SwitchActuator"],
+    "climate": ["RoomSetpoint"],
+    "cover": ["RollerShutterActuator"],
+    "siren": ["AlarmActuator"],
+    "event": ["PushButtonSensor"],
+}
+
+
+def _keyword_candidates(text: str, table: list[tuple[list[str], list[str]]]) -> list[str]:
+    text = text.lower()
+    for keywords, candidates in table:
+        if any(k in text for k in keywords):
+            return candidates
+    return []
+
+
+async def _async_build_mapping(
+    hass: HomeAssistant, host: str, password: str
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], list[dict]]:
+    """Fetch the live device list from `host` and match it, by name, against
+    the integration's existing device/entity registry rows -- producing the
+    same device_map/entity_map/serial_map that used to be assembled by hand
+    outside Home Assistant. Returns (device_map, entity_map, serial_map, issues),
+    where issues lists devices/entities that could not be matched automatically.
+    """
+    connection = await livisi_connect(host, password)
+    try:
+        live_devices: list[LivisiDevice] = await connection.async_get_devices()
+    finally:
+        await connection.close()
+
+    live_by_serial: dict[str, list[LivisiDevice]] = {}
+    live_by_name: dict[str, list[LivisiDevice]] = {}
+    for d in live_devices:
+        if d.serial_number:
+            live_by_serial.setdefault(d.serial_number, []).append(d)
+        if d.name:
+            live_by_name.setdefault(d.name, []).append(d)
+
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+
+    old_devices = [
+        entry
+        for entry in device_registry.devices.values()
+        if any(domain == DOMAIN for domain, _ in entry.identifiers)
+    ]
+
+    device_map: dict[str, str] = {}
+    serial_map: dict[str, str] = {}
+    entity_map: dict[str, str] = {}
+    issues: list[dict] = []
+
+    for old_device in old_devices:
+        old_id = next(ident for domain, ident in old_device.identifiers if domain == DOMAIN)
+        name = old_device.name_by_user or old_device.name
+
+        # Prefer matching by serial number -- unambiguous and survives a
+        # rename -- falling back to matching by name when the old registry
+        # row has no serial on file (e.g. it predates the serial_number
+        # patch, as is the case for every device from before this feature).
+        match_kind = "serial"
+        candidates = live_by_serial.get(old_device.serial_number, []) if old_device.serial_number else []
+        if not candidates:
+            match_kind = "name"
+            candidates = live_by_name.get(name, [])
+
+        if len(candidates) != 1:
+            issues.append(
+                {
+                    "kind": "device",
+                    "name": name,
+                    "old_id": old_id,
+                    "match_kind": match_kind,
+                    "status": "ambiguous" if candidates else "not_found",
+                    "candidate_count": len(candidates),
+                }
+            )
+            continue
+
+        live_device = candidates[0]
+        device_map[old_id] = live_device.id
+        if live_device.serial_number:
+            serial_map[old_id] = live_device.serial_number
+
+        used_capability_ids: set[str] = set()
+        for entity_entry in entity_registry.entities.values():
+            if entity_entry.device_id != old_device.id or entity_entry.platform != DOMAIN:
+                continue
+            unique_id = entity_entry.unique_id
+            entity_domain = entity_entry.entity_id.split(".", 1)[0]
+
+            if unique_id.startswith(old_id):
+                entity_map[unique_id] = unique_id.replace(old_id, live_device.id, 1)
+                continue
+
+            text = entity_entry.entity_id + " " + (entity_entry.original_name or "")
+            if entity_domain in DOMAIN_CAPABILITY_CANDIDATES:
+                cap_candidates = DOMAIN_CAPABILITY_CANDIDATES[entity_domain]
+            elif entity_domain == "binary_sensor":
+                cap_candidates = _keyword_candidates(text, BINARY_SENSOR_KEYWORDS)
+            elif entity_domain == "sensor":
+                cap_candidates = _keyword_candidates(text, SENSOR_KEYWORDS)
+            else:
+                cap_candidates = []
+
+            new_capability_id = None
+            for cap_type in cap_candidates:
+                cap_id = live_device.capabilities.get(cap_type)
+                if cap_id and cap_id not in used_capability_ids:
+                    new_capability_id = cap_id
+                    break
+
+            if new_capability_id:
+                used_capability_ids.add(new_capability_id)
+                entity_map[unique_id] = new_capability_id
+            else:
+                issues.append(
+                    {
+                        "kind": "entity",
+                        "entity_id": entity_entry.entity_id,
+                        "unique_id": unique_id,
+                        "old_device": old_id,
+                        "status": "not_found",
+                    }
+                )
+
+    return device_map, entity_map, serial_map, issues
 
 
 PLATFORMS: Final = [
@@ -142,14 +291,37 @@ async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
     the identifiers/unique_ids a freshly re-paired SHC issues after a factory reset,
     so history, dashboards and automations keep working for the same physical device.
 
-    device_map/entity_map are precomputed outside Home Assistant (old id -> new id);
-    this handler only applies them. With dry_run (the default), nothing is changed,
-    only reported, so the mapping can be reviewed before it is committed.
+    Either pass new_host/new_password, and the mapping is built automatically by
+    matching live SHC devices against the existing registry rows by name; or pass
+    a precomputed device_map/entity_map/serial_map (e.g. for cases the automatic
+    name matching could not resolve) to apply directly. With dry_run (the
+    default), nothing is changed, only reported, so the mapping can be reviewed
+    before it is committed. Call this before pointing the config entry itself at
+    the new SHC (see the integration's reconfigure flow) -- otherwise the
+    coordinator's own first refresh will auto-create fresh registry rows for the
+    new ids before this service gets a chance to reuse the old ones.
     """
     hass = call.hass
-    device_map: dict[str, str] = call.data["device_map"]
-    entity_map: dict[str, str] = call.data["entity_map"]
-    serial_map: dict[str, str] = call.data["serial_map"]
+    issues: list[dict] = []
+
+    if call.data.get("new_host"):
+        if not call.data.get("new_password"):
+            raise vol.Invalid("new_password is required together with new_host")
+        auto_device_map, auto_entity_map, auto_serial_map, issues = await _async_build_mapping(
+            hass, call.data["new_host"], call.data["new_password"]
+        )
+        device_map = {**auto_device_map, **call.data.get("device_map", {})}
+        entity_map = {**auto_entity_map, **call.data.get("entity_map", {})}
+        serial_map = {**auto_serial_map, **call.data.get("serial_map", {})}
+    else:
+        device_map = call.data.get("device_map")
+        entity_map = call.data.get("entity_map")
+        serial_map = call.data.get("serial_map", {})
+        if device_map is None or entity_map is None:
+            raise vol.Invalid(
+                "Pass either new_host/new_password, or both device_map and entity_map"
+            )
+
     dry_run: bool = call.data["dry_run"]
 
     device_registry = dr.async_get(hass)

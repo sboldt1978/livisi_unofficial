@@ -6,18 +6,41 @@ remap_devices:
     the ids a freshly re-paired SHC issued, so history, dashboards and
     automations keep working for the same physical device. Run once with
     dry_run true to review the plan, then once more with dry_run false to
-    apply it.
+    apply it. Call this BEFORE pointing the config entry's host at the new
+    SHC, otherwise it auto-creates fresh registry rows first. Either give
+    new_host/new_password to build the mapping automatically (matched by
+    serial number where the old device has one on file, else by name), or
+    give device_map/entity_map directly for cases that need manual input.
   fields:
+    new_host:
+      name: New SHC host
+      description: IP/hostname of the (already re-paired) SHC to read devices from.
+      required: false
+      selector:
+        text:
+    new_password:
+      name: New SHC password
+      description: Local admin password of the SHC at new_host.
+      required: false
+      selector:
+        text:
+          type: password
     device_map:
-      name: Device map
-      description: Mapping of old device identifier to new device id.
-      required: true
+      name: Device map (manual override)
+      description: >-
+        Mapping of old device identifier to new device id. Merged on top of
+        the automatic mapping when new_host is also given; required on its
+        own otherwise.
+      required: false
       selector:
         object:
     entity_map:
-      name: Entity map
-      description: Mapping of old entity unique_id to new unique_id.
-      required: true
+      name: Entity map (manual override)
+      description: >-
+        Mapping of old entity unique_id to new unique_id. Merged on top of
+        the automatic mapping when new_host is also given; required on its
+        own otherwise.
+      required: false
       selector:
         object:
     serial_map:
