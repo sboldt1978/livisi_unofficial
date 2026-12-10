@@ -20,6 +20,15 @@ remap_devices:
       required: true
       selector:
         object:
+    serial_map:
+      name: Serial number map
+      description: >-
+        Optional mapping of old device identifier to its serial number, so it
+        gets recorded in the device registry going forward (eases matching
+        after a future reset). Leave empty to skip.
+      required: false
+      selector:
+        object:
     dry_run:
       name: Dry run
       description: If true (default), only report what would change.

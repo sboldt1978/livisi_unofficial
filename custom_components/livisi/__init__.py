@@ -32,6 +32,7 @@ REMAP_DEVICES_SCHEMA = vol.Schema(
     {
         vol.Required("device_map"): {str: str},
         vol.Required("entity_map"): {str: str},
+        vol.Optional("serial_map", default=dict): {str: str},
         vol.Optional("dry_run", default=True): bool,
     }
 )
@@ -138,6 +139,7 @@ async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
     hass = call.hass
     device_map: dict[str, str] = call.data["device_map"]
     entity_map: dict[str, str] = call.data["entity_map"]
+    serial_map: dict[str, str] = call.data["serial_map"]
     dry_run: bool = call.data["dry_run"]
 
     device_registry = dr.async_get(hass)
@@ -149,9 +151,21 @@ async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
         if device is None:
             device_results.append({"old_id": old_id, "new_id": new_id, "status": "not_found"})
             continue
+        serial = serial_map.get(old_id)
         if not dry_run:
-            device_registry.async_update_device(device.id, new_identifiers={(DOMAIN, new_id)})
-        device_results.append({"old_id": old_id, "new_id": new_id, "status": "ok", "ha_device_id": device.id})
+            update_kwargs: dict = {"new_identifiers": {(DOMAIN, new_id)}}
+            if serial:
+                update_kwargs["serial_number"] = serial
+            device_registry.async_update_device(device.id, **update_kwargs)
+        device_results.append(
+            {
+                "old_id": old_id,
+                "new_id": new_id,
+                "status": "ok",
+                "ha_device_id": device.id,
+                "serial_number": serial,
+            }
+        )
 
     entities_by_unique_id = {
         entry.unique_id: entry
