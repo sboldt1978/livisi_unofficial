@@ -102,7 +102,7 @@ async def _async_build_mapping(
     old_devices = [
         entry
         for entry in device_registry.devices.values()
-        if any(domain == DOMAIN for domain, _ in entry.identifiers)
+        if any(ident[0] == DOMAIN for ident in entry.identifiers)
     ]
 
     device_map: dict[str, str] = {}
@@ -111,7 +111,7 @@ async def _async_build_mapping(
     issues: list[dict] = []
 
     for old_device in old_devices:
-        old_id = next(ident for domain, ident in old_device.identifiers if domain == DOMAIN)
+        old_id = next(ident[1] for ident in old_device.identifiers if ident[0] == DOMAIN)
         name = old_device.name_by_user or old_device.name
 
         # Prefer matching by serial number -- unambiguous and survives a
