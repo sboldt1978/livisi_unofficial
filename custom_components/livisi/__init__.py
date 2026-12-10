@@ -52,6 +52,25 @@ PLATFORMS: Final = [
 ]
 
 
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Register integration-wide services.
+
+    Registered here (not in async_setup_entry) so remap_devices stays callable
+    even while a config entry's own connection to the SHC is failing or has
+    not been (re)pointed at a new host yet -- that is precisely the window in
+    which a post-reset migration needs to run, before the entry ever connects
+    to the new SHC and auto-creates fresh device/entity registry rows for it.
+    """
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_REMAP_DEVICES,
+        _async_remap_devices,
+        schema=REMAP_DEVICES_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    return True
+
+
 async def async_setup_entry(hass: core.HomeAssistant, entry: LivisiConfigEntry) -> bool:
     """Set up Livisi Smart Home from a config entry."""
     coordinator = LivisiDataUpdateCoordinator(hass, entry)
@@ -114,15 +133,6 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: LivisiConfigEntry) 
         await coordinator.aiolivisi.close()
 
     entry.async_on_unload(close_coordinator)
-
-    if not hass.services.has_service(DOMAIN, SERVICE_REMAP_DEVICES):
-        hass.services.async_register(
-            DOMAIN,
-            SERVICE_REMAP_DEVICES,
-            _async_remap_devices,
-            schema=REMAP_DEVICES_SCHEMA,
-            supports_response=SupportsResponse.ONLY,
-        )
 
     return True
 
