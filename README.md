@@ -96,6 +96,61 @@ surviving a factory reset of the SHC with minimal disruption to an existing HA s
   registry rows for the new ids, which is exactly the duplication this service
   exists to avoid.
 
+### Step-by-step: migrating after a factory reset
+
+This is the exact, field-tested sequence (used successfully on a ~115-device setup):
+
+1. **Reset and re-pair the SHC** as normal (LIVISI app), including restoring
+   rooms/names/room assignments on the SHC itself so device names match their
+   pre-reset HA names as closely as possible -- the automatic matcher falls back
+   to matching by name for any device with no serial number on file yet (i.e.
+   every device from before this feature existed).
+2. **Deploy this branch** (`custom_components/livisi`, the whole folder) and
+   reload/restart Home Assistant. The config entry's own connection to the SHC
+   will keep failing at this point (it still points at the old host) --
+   that's expected and does **not** block the service, which is registered
+   independently of any entry's connection state for exactly this reason.
+3. **Dry run**, with `new_host`/`new_password` pointing at the already
+   re-paired SHC:
+   ```yaml
+   action: livisi.remap_devices
+   data:
+     new_host: 192.168.x.x
+     new_password: "..."
+     dry_run: true
+   ```
+   Review the response (`devices_ok`/`entities_ok` counts) and the
+   "Livisi: remap_devices needs attention" persistent notification, if any.
+   Only `ambiguous` and `collision` entries need a decision; `not_found`
+   (a device simply hasn't been re-paired yet) and
+   `skipped_disabled_duplicate` (resolved automatically, see below) are
+   informational and never block anything.
+   - A **collision** (two old registry rows share a name and both match the
+     one live device) is auto-resolved when exactly one of the duplicates is
+     disabled (`disabled_by` set, e.g. you switched it off yourself because
+     it was a stale leftover); the disabled one is reported as
+     `skipped_disabled_duplicate` instead. A genuine collision (more than one
+     enabled duplicate, or none) still needs a manual `device_map` override.
+   - An `ambiguous`/`not_found` device can also be fixed by supplying a
+     manual `device_map`/`entity_map`/`serial_map` entry (merged on top of
+     the automatic result), e.g. when an old HA name no longer matches the
+     live name exactly (a stray double space, or a rename made during
+     re-pairing).
+4. **Live run**: same call with `dry_run: false`. This is refused with a
+   clear error if unresolved `ambiguous`/`collision` issues remain, unless
+   `ignore_issues: true` is passed.
+5. **Spot-check** a couple of migrated devices in the HA UI (history,
+   automations still listed under "Zugehörig", serial number now shown under
+   "Geräte-Informationen").
+6. **Only now**, switch the config entry's host to the new SHC via
+   **Reconfigure** (Settings -> Devices & Services -> Livisi -> ⋮ ->
+   Reconfigure). The integration reconnects and recognizes the live devices
+   by the identifiers/unique_ids the service just assigned them -- no
+   duplicates.
+7. Re-run the dry run occasionally afterwards (e.g. whenever another device
+   is re-paired) to pick up stragglers; each run only maps what's newly
+   matched and leaves everything already-migrated untouched.
+
 
 ## Development
 
