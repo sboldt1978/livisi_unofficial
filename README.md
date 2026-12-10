@@ -95,6 +95,29 @@ surviving a factory reset of the SHC with minimal disruption to an existing HA s
   once the entry connects, the coordinator's first refresh auto-creates fresh
   registry rows for the new ids, which is exactly the duplication this service
   exists to avoid.
+* **`livisi.resolve_serial_conflict` service** -- covers the *other* case
+  `remap_devices` doesn't: a device re-paired onto an SHC the config entry is
+  **already connected to** (no factory reset of everything else), whose
+  serial number matches an existing, differently-identified device. Home
+  Assistant only deduplicates devices by `identifiers`, never by
+  `serial_number`, so without this the coordinator would otherwise always add
+  it as a brand-new, duplicate device -- even with an identical serial
+  number. The coordinator instead holds such a device back (it gets no
+  entities yet) and raises a "Livisi: possible duplicate device" persistent
+  notification naming the new device id and the existing device it matches.
+  Resolve it with:
+  ```yaml
+  action: livisi.resolve_serial_conflict
+  data:
+    device_id: "<new id from the notification>"
+    action: merge        # re-point the existing device/history at it...
+    # action: add_as_new # ...or explicitly accept it as a separate device
+  ```
+  `merge` reuses the same entity-matching logic as `remap_devices` (serial
+  first, then domain/keyword-based capability matching) for just that one
+  device. `add_as_new` is remembered only in memory for the running HA
+  session -- after a restart, an unresolved case is reported again rather
+  than silently staying hidden, but there's no data loss either way.
 
 ### Step-by-step: migrating after a factory reset
 
@@ -150,6 +173,33 @@ This is the exact, field-tested sequence (used successfully on a ~115-device set
 7. Re-run the dry run occasionally afterwards (e.g. whenever another device
    is re-paired) to pick up stragglers; each run only maps what's newly
    matched and leaves everything already-migrated untouched.
+
+### Dual-host failover fixes
+
+Two bugs made LAN/WLAN failover look like it "didn't work" (observed: it
+stayed down for hours even with a working secondary host configured):
+
+* **`REQUEST_TIMEOUT` was 2000 *seconds* (~33 min), not milliseconds**
+  ([`livisi` fork](https://github.com/sboldt1978/livisi), branch
+  `add-serial-number`, `livisi_const.py`). The value is passed straight to
+  aiohttp's `timeout=`, where a plain number means *seconds*; `2000` was
+  clearly meant as `2000` milliseconds. On a host that drops packets
+  silently instead of refusing the connection outright (as opposed to an
+  immediate "connection refused"/"no route to host", which fails fast
+  regardless), every request -- including the very first one, token
+  retrieval, tried against each host in turn during failover -- could hang
+  for up to that long before giving up. Fixed to a real 10 seconds.
+* **`_connect_any()` always retried the primary host first**, no matter how
+  many times it had *just* failed, before ever trying the secondary. Combined
+  with the timeout bug above, a persistently unreachable primary could burn
+  through a ~33-minute hang on *every single* reconnect attempt before even
+  trying the secondary -- in practice consuming hours without ever reaching
+  a host that actually works. Fixed in `coordinator.py` to try the host that
+  was *last known to work* first, falling back to the other configured host;
+  the configured primary/secondary order only matters for the very first
+  connect and as the fallback order otherwise. Once the primary host is
+  reachable again, a later reconnect naturally switches back to it, since by
+  then it's the one that just failed and gets tried second.
 
 
 ## Development
