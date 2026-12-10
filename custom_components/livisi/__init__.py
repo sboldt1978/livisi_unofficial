@@ -162,18 +162,41 @@ async def _async_build_mapping(
     for old_id, (old_device, name, match_kind, live_device) in provisional.items():
         claimants = claims[live_device.id]
         if len(claimants) > 1:
-            issues.append(
-                {
-                    "kind": "device",
-                    "name": name,
-                    "old_id": old_id,
-                    "match_kind": match_kind,
-                    "status": "collision",
-                    "conflicting_old_ids": claimants,
-                    "new_id": live_device.id,
-                }
-            )
-            continue
+            # A disabled duplicate (no entities, switched off by the user) is a
+            # reasonable, common case to resolve automatically: if exactly one
+            # claimant is still enabled, it is the "real" one, and the disabled
+            # duplicates are left unmapped rather than blocking the whole run.
+            enabled_claimants = [
+                cid for cid in claimants if provisional[cid][0].disabled_by is None
+            ]
+            if len(enabled_claimants) == 1:
+                if old_id != enabled_claimants[0]:
+                    issues.append(
+                        {
+                            "kind": "device",
+                            "name": name,
+                            "old_id": old_id,
+                            "match_kind": match_kind,
+                            "status": "skipped_disabled_duplicate",
+                            "new_id": live_device.id,
+                            "mapped_old_id_instead": enabled_claimants[0],
+                        }
+                    )
+                    continue
+                # old_id is the one enabled claimant: fall through and map it.
+            else:
+                issues.append(
+                    {
+                        "kind": "device",
+                        "name": name,
+                        "old_id": old_id,
+                        "match_kind": match_kind,
+                        "status": "collision",
+                        "conflicting_old_ids": claimants,
+                        "new_id": live_device.id,
+                    }
+                )
+                continue
 
         device_map[old_id] = live_device.id
         if live_device.serial_number:
