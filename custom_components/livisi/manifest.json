@@ -12,7 +12,7 @@
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/planbnet/livisi_unofficial/issues",
   "requirements": [
-    "livisi==1.0.0"
+    "livisi @ git+https://github.com/sboldt1978/livisi.git@add-serial-number"
   ],
-  "version": "2.0.1"
+  "version": "2.1.2"
 }

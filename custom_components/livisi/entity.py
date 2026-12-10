@@ -31,6 +31,12 @@ def create_device_info(config_entry, device, device_name=None, controller_regist
         suggested_area=device.room,
         configuration_url=f"http://{config_entry.data[CONF_HOST]}/#/device/{device.id}",
     )
+    # device.id changes on every factory reset / re-pairing, but the
+    # hardware serial number (requires the forked `livisi` package with
+    # the serial_number field) survives it -- needed to match devices
+    # back to their old HA registry entry after a reset.
+    if getattr(device, "serial_number", None):
+        device_info["serial_number"] = device.serial_number
     # via_device_id must be the internal device registry UUID of the SHC hub,
     # not a (DOMAIN, ...) identifier tuple. Only set it if we know the hub UUID.
     if controller_registry_id is not None:
