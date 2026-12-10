@@ -70,3 +70,29 @@ remap_devices:
       default: false
       selector:
         boolean:
+
+resolve_serial_conflict:
+  name: Resolve duplicate-serial device
+  description: >-
+    Resolves a device the integration held back because its serial number
+    matched an existing, differently-identified device (see the "Livisi:
+    possible duplicate device" notification) -- e.g. a device re-paired onto
+    an already-connected SHC without a full reset of everything else.
+    "merge" re-points the existing device's history/entities at the new id;
+    "add_as_new" explicitly accepts it as a separate, genuinely new device.
+  fields:
+    device_id:
+      name: New device id
+      description: The new (live) device id named in the notification.
+      required: true
+      selector:
+        text:
+    action:
+      name: Action
+      description: merge into the existing device, or accept it as a new one.
+      required: true
+      selector:
+        select:
+          options:
+            - merge
+            - add_as_new

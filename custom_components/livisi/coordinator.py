@@ -6,9 +6,11 @@ import asyncio
 from datetime import timedelta
 from typing import Any, TypeAlias
 
+from homeassistant.components import persistent_notification
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
@@ -29,6 +31,7 @@ from .const import (
     CONF_HOST,
     CONF_HOST_SECONDARY,
     CONF_PASSWORD,
+    DOMAIN,
     EVENT_BUTTON_PRESSED,
     EVENT_MOTION_DETECTED,
     LIVISI_EVENT,
@@ -38,6 +41,8 @@ from .const import (
     DEVICE_POLLING_DELAY,
     STATE_PROPERTIES,
 )
+
+NOTIFICATION_ID_SERIAL_CONFLICT = "livisi_serial_conflict"
 
 
 class LivisiDataUpdateCoordinator(DataUpdateCoordinator[list[LivisiDevice]]):
@@ -68,6 +73,14 @@ class LivisiDataUpdateCoordinator(DataUpdateCoordinator[list[LivisiDevice]]):
         self.active_host: str = config_entry.data[CONF_HOST]
         self._reconnecting: bool = False  # guard against re-entry in reconnect
         self._ws_generation: int = 0  # incremented each time ws_connect() is called
+        # Devices held back by _filter_serial_conflicts, keyed by their new
+        # (live) device id, pending a decision via livisi.resolve_serial_conflict.
+        self.pending_conflicts: dict[str, dict[str, Any]] = {}
+        # New device ids explicitly accepted as separate devices (action
+        # "add_as_new"), so they are not flagged again on the next refresh.
+        # In-memory only -- reset on HA restart, at which point an unresolved
+        # conflict simply reappears rather than silently staying hidden.
+        self._allowed_new_device_ids: set[str] = set()
 
     # ---------------------------------------------------------------------
     # HA lifecycle
@@ -251,6 +264,7 @@ class LivisiDataUpdateCoordinator(DataUpdateCoordinator[list[LivisiDevice]]):
         """Retrieve devices, map capabilities and ensure WS connection."""
         LOGGER.debug("Fetching devices from Livisi API")
         devices = await self.aiolivisi.async_get_devices()
+        devices = self._filter_serial_conflicts(devices)
         capability_mapping: dict[str, str] = {}
 
         for device in devices:
@@ -277,6 +291,90 @@ class LivisiDataUpdateCoordinator(DataUpdateCoordinator[list[LivisiDevice]]):
             await self.ws_connect()
 
         return devices
+
+    # ---------------------------------------------------------------------
+    # Serial-number duplicate detection
+    # ---------------------------------------------------------------------
+    def _filter_serial_conflicts(self, devices: list[LivisiDevice]) -> list[LivisiDevice]:
+        """Hold back a brand-new device whose serial number already belongs to
+        a different, still-registered device, instead of silently creating a
+        duplicate HA device for it.
+
+        Home Assistant deduplicates devices only by their `identifiers`, never
+        by `serial_number` -- so a device re-paired under a new internal SHC
+        id (e.g. re-learned without a full factory reset of everything else)
+        would otherwise always be added as a brand-new device, even with an
+        unchanged, matching serial number. Flagged devices are reported via a
+        persistent notification and resolved with the
+        `livisi.resolve_serial_conflict` service: merge into the existing HA
+        device (keeps history/automations), or explicitly accept it as a
+        separate, genuinely new device.
+        """
+        device_registry = dr.async_get(self.hass)
+        accepted: list[LivisiDevice] = []
+        pending: dict[str, dict[str, Any]] = {}
+
+        for device in devices:
+            if (
+                device.serial_number
+                and device.id not in self._allowed_new_device_ids
+                and device_registry.async_get_device(identifiers={(DOMAIN, device.id)}) is None
+            ):
+                conflict = next(
+                    (
+                        entry
+                        for entry in device_registry.devices.values()
+                        if entry.serial_number == device.serial_number
+                        and any(
+                            ident[0] == DOMAIN and ident[1] != device.id
+                            for ident in entry.identifiers
+                        )
+                    ),
+                    None,
+                )
+                if conflict is not None:
+                    old_id = next(
+                        ident[1] for ident in conflict.identifiers if ident[0] == DOMAIN
+                    )
+                    pending[device.id] = {
+                        "device": device,
+                        "existing_ha_device_id": conflict.id,
+                        "existing_id": old_id,
+                        "existing_name": conflict.name_by_user or conflict.name,
+                    }
+                    continue
+            accepted.append(device)
+
+        self.pending_conflicts = pending
+        self._update_conflict_notification()
+        return accepted
+
+    def _update_conflict_notification(self) -> None:
+        """Create, update or dismiss the serial-conflict persistent notification."""
+        if not self.pending_conflicts:
+            persistent_notification.async_dismiss(self.hass, NOTIFICATION_ID_SERIAL_CONFLICT)
+            return
+
+        lines = [
+            f"- **{info['device'].name or info['device'].type}** "
+            f"(serial {info['device'].serial_number}, new id `{new_id}`) matches the "
+            f"existing device **{info['existing_name']}**. Call `livisi.resolve_serial_conflict` "
+            f"with `device_id: {new_id}` and `action: merge` (re-point the existing device/"
+            f"history at it) or `action: add_as_new` (keep both as separate devices)."
+            for new_id, info in self.pending_conflicts.items()
+        ]
+        persistent_notification.async_create(
+            self.hass,
+            (
+                "A newly seen device's serial number matches an existing device's, but "
+                "under a different internal id (e.g. it was re-paired without a full "
+                "reset of everything else). It was held back rather than silently added "
+                "as a duplicate:\n\n"
+            )
+            + "\n".join(lines),
+            title="Livisi: possible duplicate device",
+            notification_id=NOTIFICATION_ID_SERIAL_CONFLICT,
+        )
 
     # ---------------------------------------------------------------------
     # WebSocket event callbacks

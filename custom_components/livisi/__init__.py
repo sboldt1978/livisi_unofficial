@@ -49,6 +49,15 @@ REMAP_DEVICES_SCHEMA = vol.Schema(
 
 NOTIFICATION_ID = "livisi_remap_devices_issues"
 
+SERVICE_RESOLVE_SERIAL_CONFLICT = "resolve_serial_conflict"
+
+RESOLVE_SERIAL_CONFLICT_SCHEMA = vol.Schema(
+    {
+        vol.Required("device_id"): str,
+        vol.Required("action"): vol.In(["merge", "add_as_new"]),
+    }
+)
+
 # Keyword -> candidate capability type names, used to work out which live
 # capability a (device-based) entity's unique_id should be remapped to, since
 # the entity registry does not expose device_class/original entity attributes.
@@ -202,49 +211,116 @@ async def _async_build_mapping(
         if live_device.serial_number:
             serial_map[old_id] = live_device.serial_number
 
-        used_capability_ids: set[str] = set()
-        for entity_entry in entity_registry.entities.values():
-            if entity_entry.device_id != old_device.id or entity_entry.platform != DOMAIN:
-                continue
-            unique_id = entity_entry.unique_id
-            entity_domain = entity_entry.entity_id.split(".", 1)[0]
-
-            if unique_id.startswith(old_id):
-                entity_map[unique_id] = unique_id.replace(old_id, live_device.id, 1)
-                continue
-
-            text = entity_entry.entity_id + " " + (entity_entry.original_name or "")
-            if entity_domain in DOMAIN_CAPABILITY_CANDIDATES:
-                cap_candidates = DOMAIN_CAPABILITY_CANDIDATES[entity_domain]
-            elif entity_domain == "binary_sensor":
-                cap_candidates = _keyword_candidates(text, BINARY_SENSOR_KEYWORDS)
-            elif entity_domain == "sensor":
-                cap_candidates = _keyword_candidates(text, SENSOR_KEYWORDS)
-            else:
-                cap_candidates = []
-
-            new_capability_id = None
-            for cap_type in cap_candidates:
-                cap_id = live_device.capabilities.get(cap_type)
-                if cap_id and cap_id not in used_capability_ids:
-                    new_capability_id = cap_id
-                    break
-
-            if new_capability_id:
-                used_capability_ids.add(new_capability_id)
-                entity_map[unique_id] = new_capability_id
-            else:
-                issues.append(
-                    {
-                        "kind": "entity",
-                        "entity_id": entity_entry.entity_id,
-                        "unique_id": unique_id,
-                        "old_device": old_id,
-                        "status": "not_found",
-                    }
-                )
+        partial_entity_map, partial_issues = _match_entities_for_device(
+            entity_registry, old_device.id, old_id, live_device
+        )
+        entity_map.update(partial_entity_map)
+        issues.extend(partial_issues)
 
     return device_map, entity_map, serial_map, issues
+
+
+def _match_entities_for_device(
+    entity_registry: er.EntityRegistry,
+    old_device_ha_id: str,
+    old_id: str,
+    live_device: LivisiDevice,
+) -> tuple[dict[str, str], list[dict]]:
+    """Work out entity_map updates for one old device matched to one live device.
+
+    old_device_ha_id is the HA device-registry row id (DeviceEntry.id) of the
+    old device; old_id is its livisi identifier ((DOMAIN, old_id)). Shared by
+    the bulk remap_devices mapping builder and the single-device serial
+    conflict resolver in _async_resolve_serial_conflict.
+    """
+    entity_map: dict[str, str] = {}
+    issues: list[dict] = []
+    used_capability_ids: set[str] = set()
+
+    for entity_entry in entity_registry.entities.values():
+        if entity_entry.device_id != old_device_ha_id or entity_entry.platform != DOMAIN:
+            continue
+        unique_id = entity_entry.unique_id
+        entity_domain = entity_entry.entity_id.split(".", 1)[0]
+
+        if unique_id.startswith(old_id):
+            entity_map[unique_id] = unique_id.replace(old_id, live_device.id, 1)
+            continue
+
+        text = entity_entry.entity_id + " " + (entity_entry.original_name or "")
+        if entity_domain in DOMAIN_CAPABILITY_CANDIDATES:
+            cap_candidates = DOMAIN_CAPABILITY_CANDIDATES[entity_domain]
+        elif entity_domain == "binary_sensor":
+            cap_candidates = _keyword_candidates(text, BINARY_SENSOR_KEYWORDS)
+        elif entity_domain == "sensor":
+            cap_candidates = _keyword_candidates(text, SENSOR_KEYWORDS)
+        else:
+            cap_candidates = []
+
+        new_capability_id = None
+        for cap_type in cap_candidates:
+            cap_id = live_device.capabilities.get(cap_type)
+            if cap_id and cap_id not in used_capability_ids:
+                new_capability_id = cap_id
+                break
+
+        if new_capability_id:
+            used_capability_ids.add(new_capability_id)
+            entity_map[unique_id] = new_capability_id
+        else:
+            issues.append(
+                {
+                    "kind": "entity",
+                    "entity_id": entity_entry.entity_id,
+                    "unique_id": unique_id,
+                    "old_device": old_id,
+                    "status": "not_found",
+                }
+            )
+
+    return entity_map, issues
+
+
+def _apply_entity_map(
+    entity_registry: er.EntityRegistry, entity_map: dict[str, str], dry_run: bool
+) -> list[dict]:
+    """Apply (or, if dry_run, just report) an old_unique_id -> new_unique_id map."""
+    entities_by_unique_id = {
+        entry.unique_id: entry
+        for entry in entity_registry.entities.values()
+        if entry.platform == DOMAIN
+    }
+    results: list[dict] = []
+    for old_unique_id, new_unique_id in entity_map.items():
+        entry = entities_by_unique_id.get(old_unique_id)
+        if entry is None:
+            results.append(
+                {"old_unique_id": old_unique_id, "new_unique_id": new_unique_id, "status": "not_found"}
+            )
+            continue
+        if not dry_run:
+            try:
+                entity_registry.async_update_entity(entry.entity_id, new_unique_id=new_unique_id)
+            except ValueError as err:
+                results.append(
+                    {
+                        "old_unique_id": old_unique_id,
+                        "new_unique_id": new_unique_id,
+                        "entity_id": entry.entity_id,
+                        "status": "error",
+                        "error": str(err),
+                    }
+                )
+                continue
+        results.append(
+            {
+                "old_unique_id": old_unique_id,
+                "new_unique_id": new_unique_id,
+                "entity_id": entry.entity_id,
+                "status": "ok",
+            }
+        )
+    return results
 
 
 PLATFORMS: Final = [
@@ -275,6 +351,13 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         SERVICE_REMAP_DEVICES,
         _async_remap_devices,
         schema=REMAP_DEVICES_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_RESOLVE_SERIAL_CONFLICT,
+        _async_resolve_serial_conflict,
+        schema=RESOLVE_SERIAL_CONFLICT_SCHEMA,
         supports_response=SupportsResponse.ONLY,
     )
     return True
@@ -453,42 +536,7 @@ async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
             }
         )
 
-    entities_by_unique_id = {
-        entry.unique_id: entry
-        for entry in entity_registry.entities.values()
-        if entry.platform == DOMAIN
-    }
-
-    entity_results: list[dict] = []
-    for old_unique_id, new_unique_id in entity_map.items():
-        entry = entities_by_unique_id.get(old_unique_id)
-        if entry is None:
-            entity_results.append(
-                {"old_unique_id": old_unique_id, "new_unique_id": new_unique_id, "status": "not_found"}
-            )
-            continue
-        if not dry_run:
-            try:
-                entity_registry.async_update_entity(entry.entity_id, new_unique_id=new_unique_id)
-            except ValueError as err:
-                entity_results.append(
-                    {
-                        "old_unique_id": old_unique_id,
-                        "new_unique_id": new_unique_id,
-                        "entity_id": entry.entity_id,
-                        "status": "error",
-                        "error": str(err),
-                    }
-                )
-                continue
-        entity_results.append(
-            {
-                "old_unique_id": old_unique_id,
-                "new_unique_id": new_unique_id,
-                "entity_id": entry.entity_id,
-                "status": "ok",
-            }
-        )
+    entity_results = _apply_entity_map(entity_registry, entity_map, dry_run)
 
     summary = {
         "dry_run": dry_run,
@@ -511,6 +559,76 @@ async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
         summary["entities_total"],
     )
     return summary
+
+
+async def _async_resolve_serial_conflict(call: ServiceCall) -> ServiceResponse:
+    """Resolve a device the coordinator held back because its serial number
+    matched an existing, differently-identified device (see
+    LivisiDataUpdateCoordinator._filter_serial_conflicts) -- e.g. a device
+    re-paired onto an SHC the config entry is already connected to, without a
+    full reset of every other device.
+
+    action "merge" re-points the existing device's/entities' registry rows at
+    the new id, the same way remap_devices does for a whole reset, so history
+    and automations keep working. action "add_as_new" explicitly accepts the
+    device as a genuinely separate one; the next refresh then creates a fresh
+    device/entities for it, as the integration normally would.
+    """
+    hass = call.hass
+    device_id: str = call.data["device_id"]
+    action: str = call.data["action"]
+
+    coordinator: LivisiDataUpdateCoordinator | None = None
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        candidate = getattr(entry, "runtime_data", None)
+        if candidate is not None and device_id in candidate.pending_conflicts:
+            coordinator = candidate
+            break
+
+    if coordinator is None:
+        raise ServiceValidationError(
+            f"No pending serial conflict found for device_id '{device_id}'. It may "
+            "already have been resolved, or no longer matches a live device "
+            "(check the 'Livisi: possible duplicate device' notification)."
+        )
+
+    conflict = coordinator.pending_conflicts.pop(device_id)
+    coordinator._update_conflict_notification()
+
+    if action == "add_as_new":
+        coordinator._allowed_new_device_ids.add(device_id)
+        await coordinator.async_request_refresh()
+        return {"status": "added_as_new", "device_id": device_id}
+
+    # action == "merge"
+    live_device: LivisiDevice = conflict["device"]
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+
+    device_registry.async_update_device(
+        conflict["existing_ha_device_id"],
+        new_identifiers={(DOMAIN, device_id)},
+        serial_number=live_device.serial_number,
+    )
+    entity_map, entity_issues = _match_entities_for_device(
+        entity_registry,
+        conflict["existing_ha_device_id"],
+        conflict["existing_id"],
+        live_device,
+    )
+    entity_results = _apply_entity_map(entity_registry, entity_map, dry_run=False)
+
+    await coordinator.async_request_refresh()
+
+    return {
+        "status": "merged",
+        "device_id": device_id,
+        "ha_device_id": conflict["existing_ha_device_id"],
+        "entities_total": len(entity_map),
+        "entities_ok": sum(1 for r in entity_results if r["status"] == "ok"),
+        "entities_error": sum(1 for r in entity_results if r["status"] == "error"),
+        "unmatched_entities": entity_issues,
+    }
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: LivisiConfigEntry) -> bool:
