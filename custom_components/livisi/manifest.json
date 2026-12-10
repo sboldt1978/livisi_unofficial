@@ -14,5 +14,5 @@
   "requirements": [
     "livisi @ git+https://github.com/sboldt1978/livisi.git@add-serial-number"
   ],
-  "version": "2.1.2"
+  "version": "2.1.2.1"
 }
