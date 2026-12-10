@@ -110,6 +110,16 @@ async def _async_build_mapping(
     entity_map: dict[str, str] = {}
     issues: list[dict] = []
 
+    # First pass: work out which live device each old device would match,
+    # without committing anything yet. Two old registry rows can share the
+    # same name (e.g. stale duplicate rows left over from an earlier partial
+    # migration) and both uniquely match the one live device that name now
+    # belongs to; that is a collision, not two valid matches, and must be
+    # caught before either is written -- otherwise both old rows would end
+    # up pointing at the same new identifier.
+    provisional: dict[str, tuple] = {}  # old_id -> (old_device, name, match_kind, live_device)
+    claims: dict[str, list[str]] = {}  # live_device.id -> [old_id, ...]
+
     for old_device in old_devices:
         old_id = next(ident[1] for ident in old_device.identifiers if ident[0] == DOMAIN)
         name = old_device.name_by_user or old_device.name
@@ -138,6 +148,25 @@ async def _async_build_mapping(
             continue
 
         live_device = candidates[0]
+        provisional[old_id] = (old_device, name, match_kind, live_device)
+        claims.setdefault(live_device.id, []).append(old_id)
+
+    for old_id, (old_device, name, match_kind, live_device) in provisional.items():
+        claimants = claims[live_device.id]
+        if len(claimants) > 1:
+            issues.append(
+                {
+                    "kind": "device",
+                    "name": name,
+                    "old_id": old_id,
+                    "match_kind": match_kind,
+                    "status": "collision",
+                    "conflicting_old_ids": claimants,
+                    "new_id": live_device.id,
+                }
+            )
+            continue
+
         device_map[old_id] = live_device.id
         if live_device.serial_number:
             serial_map[old_id] = live_device.serial_number
