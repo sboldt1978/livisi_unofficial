@@ -52,6 +52,51 @@ All configuration is done in the UI. See the [official documentation](https://ww
 * The low level connection code is now provided by the [`livisi`](https://github.com/planbnet/livisi) package
 
 
+## Fork-specific: SHC reset migration (`feat/reset-migration` branch)
+
+On top of upstream, this fork (`sboldt1978/livisi_unofficial`) adds features aimed at
+surviving a factory reset of the SHC with minimal disruption to an existing HA setup:
+
+* **Dual-host failover** -- a config entry can have a primary and a secondary host
+  (e.g. LAN and WLAN address of the same SHC); the coordinator tries both and keeps
+  using whichever answers, with a reconfigure flow to change host(s)/password without
+  reinstalling the integration.
+* **Device serial numbers in the registry** -- `LivisiDevice.serial_number` (added in
+  the [`sboldt1978/livisi`](https://github.com/sboldt1978/livisi) fork, branch
+  `add-serial-number`, which `manifest.json` points at via a git requirement) is now
+  written into Home Assistant's device registry (`entity.py`). Going forward, this
+  lets a future reset be matched automatically by serial number instead of by name.
+* **`livisi.remap_devices` service** -- after a factory reset and re-pairing, the SHC
+  issues brand-new internal device and capability ids, so Home Assistant would
+  otherwise treat every device as new, losing history, dashboard cards and
+  automations tied to the old `entity_id`/`unique_id`. This one-time service instead
+  re-points the *existing* device/entity registry rows at the new ids:
+
+  ```yaml
+  action: livisi.remap_devices
+  data:
+    new_host: 192.168.x.x      # the already re-paired SHC
+    new_password: "..."
+    dry_run: true              # review the plan first; rerun with false to apply
+  ```
+
+  It connects to `new_host` directly, reads the live device list, and matches each
+  one against the existing registry: by serial number when the old row has one on
+  file (unambiguous, survives renames), otherwise by name (the only option for
+  devices registered before the serial_number patch existed -- true for every
+  device from before this feature). Capability-based entities (most of them --
+  switches, climate, cover, siren, binary sensors, several sensors) are resolved via
+  the entity's domain plus keywords in its (German) name, since the entity registry
+  does not expose `device_class`. A manual `device_map`/`entity_map`/`serial_map`
+  can be supplied instead (or on top, for anything left ambiguous) -- see
+  `services.yaml` for the full field list.
+
+  **Run this before switching the config entry's host to the new SHC**, not after:
+  once the entry connects, the coordinator's first refresh auto-creates fresh
+  registry rows for the new ids, which is exactly the duplication this service
+  exists to avoid.
+
+
 ## Development
 
 1. Clone this repository and open it in a devcontainer.
