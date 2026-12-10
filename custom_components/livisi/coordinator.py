@@ -94,9 +94,20 @@ class LivisiDataUpdateCoordinator(DataUpdateCoordinator[list[LivisiDevice]]):
     # Failover connection logic
     # ---------------------------------------------------------------------
     async def _connect_any(self) -> None:
-        """Try connecting to primary host, then secondary (if configured).
+        """Try the currently active host first, then the other configured host.
 
-        Always tries primary first (prefer-primary policy).
+        Reconnecting to whichever host was last known to work -- rather than
+        always probing the primary host first, regardless of how often it
+        has just failed -- matters because each failed attempt can itself
+        take a while to time out (particularly on a host that drops packets
+        silently instead of refusing the connection outright). Always
+        retrying primary first would otherwise burn through that timeout on
+        a host already known to be down before ever trying the alternative,
+        which from the outside looks like failover "not working" even
+        though it would eventually get there. Once the primary host is
+        reachable again, a later reconnect naturally switches back to it,
+        since by then it is the one that last failed and gets tried second.
+
         Sets self.active_host and self.aiolivisi on success.
         Raises WrongCredentialException immediately on auth failure.
         Raises the last connectivity exception if all hosts are exhausted.
@@ -104,9 +115,12 @@ class LivisiDataUpdateCoordinator(DataUpdateCoordinator[list[LivisiDevice]]):
         primary = self.config_entry.data[CONF_HOST]
         secondary = self.config_entry.data.get(CONF_HOST_SECONDARY)
 
-        hosts: list[str] = [primary]
-        if secondary:
-            hosts.append(secondary)
+        all_hosts = [primary] + ([secondary] if secondary else [])
+        # Try the host we were last connected to first; fall back to the
+        # others in their usual (primary-first) order.
+        hosts: list[str] = sorted(
+            all_hosts, key=lambda h: h != self.active_host
+        )
 
         last_exc: Exception | None = None
         for host in hosts:
