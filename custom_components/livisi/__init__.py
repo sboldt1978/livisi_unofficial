@@ -385,6 +385,14 @@ async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
     dry_run: bool = call.data["dry_run"]
     ignore_issues: bool = call.data["ignore_issues"]
 
+    # Only an actual ambiguity needs a human decision. "not_found" is the
+    # expected, common case of a device that simply has not been re-paired
+    # (yet) -- it is not an error, and it never goes away by itself, so
+    # treating it as blocking would make a live run permanently impossible.
+    # "skipped_disabled_duplicate" is already resolved automatically. Neither
+    # should hold up the rest of the mapping.
+    blocking_issues = [i for i in issues if i["status"] in ("ambiguous", "collision")]
+
     if issues:
         lines = [
             f"- {i['kind']} **{i.get('name', i.get('entity_id'))}** "
@@ -394,22 +402,30 @@ async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
         ]
         persistent_notification.async_create(
             hass,
-            "The following devices/entities could not be matched automatically and "
-            "were left out of the mapping. Resolve them with a manual device_map/"
-            "entity_map/serial_map override (merged on top of the automatic result), "
-            "or accept the gap by passing ignore_issues: true to proceed anyway.\n\n"
+            (
+                "The following devices/entities need a manual device_map/entity_map/"
+                "serial_map override to be included (merged on top of the automatic "
+                "result): " + ", ".join(i.get("name", i.get("entity_id")) for i in blocking_issues)
+                if blocking_issues
+                else "All ambiguities resolved automatically; the items below are informational "
+                "only (not yet re-paired, or an automatically skipped disabled duplicate) and do "
+                "not block a live run."
+            )
+            + "\n\n"
             + "\n".join(lines),
-            title="Livisi: remap_devices needs attention",
+            title="Livisi: remap_devices needs attention"
+            if blocking_issues
+            else "Livisi: remap_devices (informational)",
             notification_id=NOTIFICATION_ID,
         )
     else:
         persistent_notification.async_dismiss(hass, NOTIFICATION_ID)
 
-    if issues and not dry_run and not ignore_issues:
+    if blocking_issues and not dry_run and not ignore_issues:
         raise ServiceValidationError(
-            f"{len(issues)} device(s)/entity(ies) could not be matched automatically "
-            "(see the Livisi: remap_devices needs attention notification). Resolve "
-            "them first, or pass ignore_issues: true to apply the rest anyway."
+            f"{len(blocking_issues)} device(s)/entity(ies) are ambiguous and need a "
+            "decision (see the Livisi: remap_devices needs attention notification). "
+            "Resolve them first, or pass ignore_issues: true to apply the rest anyway."
         )
 
     device_registry = dr.async_get(hass)
