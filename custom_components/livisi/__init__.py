@@ -631,6 +631,29 @@ async def _async_resolve_serial_conflict(call: ServiceCall) -> ServiceResponse:
     }
 
 
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: LivisiConfigEntry, device_entry: dr.DeviceEntry
+) -> bool:
+    """Allow manually deleting a device from the UI.
+
+    Without this, Home Assistant only offers "Delete" for a device the
+    integration has already stopped reporting -- never for one it is
+    actively polling, however this is relevant on its own: `remap_devices`
+    matches by name whenever a device has no serial number on file (true
+    for every one from before the serial_number patch), and that match
+    fails with a "collision" if a device gets re-paired (without a full
+    reset) before remap_devices runs for it -- the normal setup flow has
+    already auto-created a second, duplicate device/entities for it by
+    then, since only a *serial* match is held back automatically (see
+    LivisiDataUpdateCoordinator._filter_serial_conflicts). Deleting that
+    duplicate here frees its identifiers so remap_devices can then
+    re-point the original device/entities at them without a conflict. The
+    SHC hub device itself (identifiers={(DOMAIN, entry.entry_id)}) is
+    excluded since config entry removal is the proper way to remove that.
+    """
+    return (DOMAIN, entry.entry_id) not in device_entry.identifiers
+
+
 async def async_unload_entry(hass: HomeAssistant, entry: LivisiConfigEntry) -> bool:
     """Unload a config entry."""
     return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
