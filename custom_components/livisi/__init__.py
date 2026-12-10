@@ -4,10 +4,18 @@ from __future__ import annotations
 
 from typing import Final
 
+import voluptuous as vol
+
 from homeassistant import core
 from homeassistant.exceptions import ConfigEntryNotReady, ConfigEntryAuthFailed
 from homeassistant.const import Platform
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
 
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -17,6 +25,16 @@ from livisi import WrongCredentialException
 
 from .const import DOMAIN, LOGGER, SWITCH_DEVICE_TYPES
 from .coordinator import LivisiConfigEntry, LivisiDataUpdateCoordinator
+
+SERVICE_REMAP_DEVICES = "remap_devices"
+
+REMAP_DEVICES_SCHEMA = vol.Schema(
+    {
+        vol.Required("device_map"): {str: str},
+        vol.Required("entity_map"): {str: str},
+        vol.Optional("dry_run", default=True): bool,
+    }
+)
 
 
 PLATFORMS: Final = [
@@ -95,7 +113,104 @@ async def async_setup_entry(hass: core.HomeAssistant, entry: LivisiConfigEntry) 
         await coordinator.aiolivisi.close()
 
     entry.async_on_unload(close_coordinator)
+
+    if not hass.services.has_service(DOMAIN, SERVICE_REMAP_DEVICES):
+        hass.services.async_register(
+            DOMAIN,
+            SERVICE_REMAP_DEVICES,
+            _async_remap_devices,
+            schema=REMAP_DEVICES_SCHEMA,
+            supports_response=SupportsResponse.ONLY,
+        )
+
     return True
+
+
+async def _async_remap_devices(call: ServiceCall) -> ServiceResponse:
+    """One-time migration helper: re-point existing device/entity registry rows at
+    the identifiers/unique_ids a freshly re-paired SHC issues after a factory reset,
+    so history, dashboards and automations keep working for the same physical device.
+
+    device_map/entity_map are precomputed outside Home Assistant (old id -> new id);
+    this handler only applies them. With dry_run (the default), nothing is changed,
+    only reported, so the mapping can be reviewed before it is committed.
+    """
+    hass = call.hass
+    device_map: dict[str, str] = call.data["device_map"]
+    entity_map: dict[str, str] = call.data["entity_map"]
+    dry_run: bool = call.data["dry_run"]
+
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+
+    device_results: list[dict] = []
+    for old_id, new_id in device_map.items():
+        device = device_registry.async_get_device(identifiers={(DOMAIN, old_id)})
+        if device is None:
+            device_results.append({"old_id": old_id, "new_id": new_id, "status": "not_found"})
+            continue
+        if not dry_run:
+            device_registry.async_update_device(device.id, new_identifiers={(DOMAIN, new_id)})
+        device_results.append({"old_id": old_id, "new_id": new_id, "status": "ok", "ha_device_id": device.id})
+
+    entities_by_unique_id = {
+        entry.unique_id: entry
+        for entry in entity_registry.entities.values()
+        if entry.platform == DOMAIN
+    }
+
+    entity_results: list[dict] = []
+    for old_unique_id, new_unique_id in entity_map.items():
+        entry = entities_by_unique_id.get(old_unique_id)
+        if entry is None:
+            entity_results.append(
+                {"old_unique_id": old_unique_id, "new_unique_id": new_unique_id, "status": "not_found"}
+            )
+            continue
+        if not dry_run:
+            try:
+                entity_registry.async_update_entity(entry.entity_id, new_unique_id=new_unique_id)
+            except ValueError as err:
+                entity_results.append(
+                    {
+                        "old_unique_id": old_unique_id,
+                        "new_unique_id": new_unique_id,
+                        "entity_id": entry.entity_id,
+                        "status": "error",
+                        "error": str(err),
+                    }
+                )
+                continue
+        entity_results.append(
+            {
+                "old_unique_id": old_unique_id,
+                "new_unique_id": new_unique_id,
+                "entity_id": entry.entity_id,
+                "status": "ok",
+            }
+        )
+
+    summary = {
+        "dry_run": dry_run,
+        "devices_total": len(device_map),
+        "devices_ok": sum(1 for r in device_results if r["status"] == "ok"),
+        "devices_not_found": sum(1 for r in device_results if r["status"] == "not_found"),
+        "entities_total": len(entity_map),
+        "entities_ok": sum(1 for r in entity_results if r["status"] == "ok"),
+        "entities_not_found": sum(1 for r in entity_results if r["status"] == "not_found"),
+        "entities_error": sum(1 for r in entity_results if r["status"] == "error"),
+        "devices": device_results,
+        "entities": entity_results,
+    }
+    LOGGER.info(
+        "livisi.remap_devices (dry_run=%s): devices %s/%s ok, entities %s/%s ok",
+        dry_run,
+        summary["devices_ok"],
+        summary["devices_total"],
+        summary["entities_ok"],
+        summary["entities_total"],
+    )
+    return summary
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: LivisiConfigEntry) -> bool:

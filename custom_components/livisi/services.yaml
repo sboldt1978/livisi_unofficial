@@ -1,0 +1,29 @@
+remap_devices:
+  name: Remap devices after SHC reset
+  description: >-
+    One-time migration helper after a factory reset + re-pairing of the SHC.
+    Re-points existing device/entity registry rows (identifiers/unique_ids) at
+    the ids a freshly re-paired SHC issued, so history, dashboards and
+    automations keep working for the same physical device. Run once with
+    dry_run true to review the plan, then once more with dry_run false to
+    apply it.
+  fields:
+    device_map:
+      name: Device map
+      description: Mapping of old device identifier to new device id.
+      required: true
+      selector:
+        object:
+    entity_map:
+      name: Entity map
+      description: Mapping of old entity unique_id to new unique_id.
+      required: true
+      selector:
+        object:
+    dry_run:
+      name: Dry run
+      description: If true (default), only report what would change.
+      required: false
+      default: true
+      selector:
+        boolean:
