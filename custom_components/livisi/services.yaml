@@ -59,3 +59,14 @@ remap_devices:
       default: true
       selector:
         boolean:
+    ignore_issues:
+      name: Ignore issues
+      description: >-
+        Devices/entities that could not be matched automatically are listed
+        in a persistent notification and block a live run (dry_run: false)
+        by default. Set this to true to apply the rest of the mapping anyway,
+        leaving the unmatched ones for a manual follow-up.
+      required: false
+      default: false
+      selector:
+        boolean:
